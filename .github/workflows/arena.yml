@@ -186,3 +186,29 @@ jobs:
               --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
               --data-urlencode "text=ARENA [3/3 Maestro] No screenshot captured for ${SOURCE_REPO}"
           fi
+
+  # ---------------------------------------------------------
+  # JOB 4: Deliver Verified APK to Telegram (ONLY on PASS)
+  # ---------------------------------------------------------
+  deliver-apk:
+    needs: [static-manifest-check, crash-and-stress]
+    if: success()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      APK_URL: ${{ inputs.apk_url }}
+      APP_NAME: ${{ inputs.app_name }}
+      APP_ID: ${{ inputs.app_id }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+
+    steps:
+      - name: Download & Send Verified Debug APK
+        run: |
+          curl -fsSL "$APK_URL" -o app-debug.apk
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
+            -F chat_id="${TELEGRAM_CHAT_ID}" \
+            -F document="@app-debug.apk" \
+            -F caption="VERIFIED PASS | ${APP_NAME} (${APP_ID}) from ${SOURCE_REPO} — passed Static + Crash/Monkey QA."
+          rm -f app-debug.apk
