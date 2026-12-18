@@ -112,18 +112,8 @@ jobs:
             sleep 3
             adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime.*${APP_ID}|Unable to instantiate" > crash.log || true
             rm -f app-debug.apk
-          script: |
-            adb install -r app-debug.apk
-            adb logcat -c
-            adb shell monkey -p "${APP_ID}" -c android.intent.category.LAUNCHER 1
-            sleep 6
-            adb shell monkey -p "${APP_ID}" --throttle 150 --ignore-crashes --ignore-timeouts 150 || true
-            sleep 3
-            adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime.*${APP_ID}|Unable to instantiate" > crash.log || true
-            rm -f app-debug.apk
             test ! -s crash.log || (echo "CRASH DETECTED" && cat crash.log && exit 1)
             echo "NO CRASHES"
-
 
       - name: Report Crash/Pass to Telegram
         if: always()
