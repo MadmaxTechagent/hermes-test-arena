@@ -38,22 +38,28 @@ jobs:
 
     steps:
       - name: Download Debug APK
-        run: curl -fsSL "$APK_URL" -o app-debug.apk
+        run: |
+          curl -fSL -o app-debug.apk "$APK_URL"
+          ls -lh app-debug.apk
+          file app-debug.apk
 
       - name: Inspect APK Label, Package ID & Size
         id: inspect
         run: |
           AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1)
           SIZE_MB=$(du -m app-debug.apk | cut -f1)
-          BADGING=$($AAPT dump badging app-debug.apk | head -n 15)
-          echo "$BADGING"
-          ACTUAL_PKG=$(echo "$BADGING" | grep "package:" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
-          ACTUAL_LABEL=$(echo "$BADGING" | grep "application-label:" | sed -n "s/.*application-label:'\([^']*\)'.*/\1/p")
+          BADGING=$($AAPT dump badging app-debug.apk 2>&1 || true)
+          echo "$BADGING" | head -n 30
+          ACTUAL_PKG=$(echo "$BADGING" | grep -m1 "^package:" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
+          ACTUAL_LABEL=$(echo "$BADGING" | grep -m1 "^application-label:" | sed -n "s/.*application-label:'\([^']*\)'.*/\1/p")
           echo "Actual Package: $ACTUAL_PKG | Label: $ACTUAL_LABEL | Size: ${SIZE_MB}MB"
 
           STATUS="PASS"
           NOTES=""
-          if echo "$ACTUAL_LABEL" | grep -iq "madmax"; then
+          if [ -z "$ACTUAL_PKG" ]; then
+            STATUS="FAIL"
+            NOTES="Downloaded file is not a valid APK (check apk_url redirect)."
+          elif echo "$ACTUAL_LABEL" | grep -iq "madmax"; then
             STATUS="FAIL"
             NOTES="Label is still MadMax ($ACTUAL_LABEL)."
           fi
@@ -79,16 +85,23 @@ jobs:
       SOURCE_REPO: ${{ inputs.source_repo }}
 
     steps:
+      - name: Enable KVM Hardware Acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
       - name: Download Debug APK
-        run: curl -fsSL "$APK_URL" -o app-debug.apk
+        run: curl -fSL -o app-debug.apk "$APK_URL"
 
       - name: Run Emulator + Monkey + Logcat
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 29
           target: default
           arch: x86_64
           profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
             adb install -r app-debug.apk
@@ -133,6 +146,12 @@ jobs:
       SOURCE_REPO: ${{ inputs.source_repo }}
 
     steps:
+      - name: Enable KVM Hardware Acceleration
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
       - name: Setup Java 17 (required by Maestro CLI)
         uses: actions/setup-java@v6
         with:
@@ -143,7 +162,7 @@ jobs:
         run: |
           curl -fsSL "https://get.maestro.mobile.dev" | bash
           echo "$HOME/.maestro/bin" >> $GITHUB_PATH
-          curl -fsSL "$APK_URL" -o app-debug.apk
+          curl -fSL -o app-debug.apk "$APK_URL"
 
       - name: Create Generic Smoke Flow
         run: |
@@ -163,10 +182,11 @@ jobs:
       - name: Run Maestro on Emulator
         uses: reactivecircus/android-emulator-runner@v2
         with:
-          api-level: 34
+          api-level: 29
           target: default
           arch: x86_64
           profile: pixel_6
+          emulator-options: -no-snapshot-save -no-window -gpu swiftshader_indirect -noaudio -no-boot-anim -camera-back none
           disable-animations: true
           script: |
             adb install -r app-debug.apk
@@ -206,7 +226,7 @@ jobs:
     steps:
       - name: Download & Send Verified Debug APK
         run: |
-          curl -fsSL "$APK_URL" -o app-debug.apk
+          curl -fSL -o app-debug.apk "$APK_URL"
           curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendDocument" \
             -F chat_id="${TELEGRAM_CHAT_ID}" \
             -F document="@app-debug.apk" \
