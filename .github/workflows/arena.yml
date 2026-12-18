@@ -1,0 +1,188 @@
+name: Hermes Public Test Arena (Zero-Token Parallel QA)
+
+on:
+  workflow_dispatch:
+    inputs:
+      apk_url:
+        description: "Temporary direct download URL for app-debug.apk"
+        required: true
+        type: string
+      app_name:
+        description: "Expected app_name (e.g. LocalSend Lite)"
+        required: true
+        type: string
+      app_id:
+        description: "Android package ID (e.g. com.madmaxtech.localsend)"
+        required: true
+        type: string
+      source_repo:
+        description: "Private source repo name (for Telegram label)"
+        required: false
+        default: "unknown-repo"
+        type: string
+
+jobs:
+  # ---------------------------------------------------------
+  # JOB 1: Static APK & Manifest Sanity (Catches "MadMax")
+  # ---------------------------------------------------------
+  static-manifest-check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      APK_URL: ${{ inputs.apk_url }}
+      APP_NAME: ${{ inputs.app_name }}
+      APP_ID: ${{ inputs.app_id }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+
+    steps:
+      - name: Download Debug APK
+        run: curl -fsSL "$APK_URL" -o app-debug.apk
+
+      - name: Inspect APK Label, Package ID & Size
+        id: inspect
+        run: |
+          AAPT=$(find "$ANDROID_HOME/build-tools" -name aapt | sort -V | tail -n 1)
+          SIZE_MB=$(du -m app-debug.apk | cut -f1)
+          BADGING=$($AAPT dump badging app-debug.apk | head -n 15)
+          echo "$BADGING"
+          ACTUAL_PKG=$(echo "$BADGING" | grep "package:" | sed -n "s/.*name='\([^']*\)'.*/\1/p")
+          ACTUAL_LABEL=$(echo "$BADGING" | grep "application-label:" | sed -n "s/.*application-label:'\([^']*\)'.*/\1/p")
+          echo "Actual Package: $ACTUAL_PKG | Label: $ACTUAL_LABEL | Size: ${SIZE_MB}MB"
+
+          STATUS="PASS"
+          NOTES=""
+          if echo "$ACTUAL_LABEL" | grep -iq "madmax"; then
+            STATUS="FAIL"
+            NOTES="Label is still MadMax ($ACTUAL_LABEL)."
+          fi
+
+          MSG="ARENA [1/3 Static] $STATUS | $SOURCE_REPO\nLabel: $ACTUAL_LABEL\nPackage: $ACTUAL_PKG\nSize: ${SIZE_MB}MB\n$NOTES"
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=$(printf "$MSG")"
+          rm -f app-debug.apk
+          if [ "$STATUS" = "FAIL" ]; then exit 1; fi
+
+  # ---------------------------------------------------------
+  # JOB 2: Crash & Stress Gate (adb logcat + monkey)
+  # ---------------------------------------------------------
+  crash-and-stress:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      APK_URL: ${{ inputs.apk_url }}
+      APP_ID: ${{ inputs.app_id }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+
+    steps:
+      - name: Download Debug APK
+        run: curl -fsSL "$APK_URL" -o app-debug.apk
+
+      - name: Run Emulator + Monkey + Logcat
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: |
+            adb install -r app-debug.apk
+            adb logcat -c
+            adb shell monkey -p "${APP_ID}" -c android.intent.category.LAUNCHER 1
+            sleep 6
+            adb shell monkey -p "${APP_ID}" --throttle 150 --ignore-crashes --ignore-timeouts 150 || true
+            sleep 3
+            adb logcat -d | grep -E "FATAL EXCEPTION|AndroidRuntime.*${APP_ID}|Unable to instantiate" > crash.log || true
+            rm -f app-debug.apk
+            if [ -s crash.log ]; then
+              echo "CRASH DETECTED"
+              cat crash.log
+              exit 1
+            fi
+            echo "NO CRASHES"
+
+      - name: Report Crash/Pass to Telegram
+        if: always()
+        run: |
+          if [ "${{ job.status }}" = "success" ]; then
+            TEXT="ARENA [2/3 Crash & Monkey] PASS | ${SOURCE_REPO} (${APP_ID})"
+          else
+            CRASH="$(tail -n 25 crash.log 2>/dev/null || echo 'Emulator failed before crash.log')"
+            TEXT="ARENA [2/3 Crash & Monkey] FAIL | ${SOURCE_REPO} (${APP_ID})\n\n${CRASH}"
+          fi
+          curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+            --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+            --data-urlencode "text=$(printf "$TEXT")"
+
+  # ---------------------------------------------------------
+  # JOB 3: Maestro E2E Flow + Launch Screenshot (Zero Tokens)
+  # ---------------------------------------------------------
+  maestro-e2e:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+      TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+      APK_URL: ${{ inputs.apk_url }}
+      APP_ID: ${{ inputs.app_id }}
+      SOURCE_REPO: ${{ inputs.source_repo }}
+
+    steps:
+      - name: Setup Java 17 (required by Maestro CLI)
+        uses: actions/setup-java@v6
+        with:
+          distribution: "temurin"
+          java-version: "17"
+
+      - name: Install Maestro CLI & Download Debug APK
+        run: |
+          curl -fsSL "https://get.maestro.mobile.dev" | bash
+          echo "$HOME/.maestro/bin" >> $GITHUB_PATH
+          curl -fsSL "$APK_URL" -o app-debug.apk
+
+      - name: Create Generic Smoke Flow
+        run: |
+          cat << EOF > smoke.yaml
+          appId: ${APP_ID}
+          ---
+          - launchApp:
+              clearState: true
+          - waitForAnimationToEnd
+          - takeScreenshot: screen_01_launch
+          - swipe:
+              direction: UP
+              duration: 500
+          - takeScreenshot: screen_02_scrolled
+          EOF
+
+      - name: Run Maestro on Emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 34
+          target: default
+          arch: x86_64
+          profile: pixel_6
+          disable-animations: true
+          script: |
+            adb install -r app-debug.apk
+            $HOME/.maestro/bin/maestro test smoke.yaml || true
+            rm -f app-debug.apk
+
+      - name: Send Launch Screenshot to Telegram
+        if: always()
+        run: |
+          if [ -f "screen_01_launch.png" ]; then
+            curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendPhoto" \
+              -F chat_id="${TELEGRAM_CHAT_ID}" \
+              -F photo="@screen_01_launch.png" \
+              -F caption="ARENA [3/3 Maestro] Launch Screenshot | ${SOURCE_REPO} (${APP_ID})"
+          else
+            curl -sS -X POST "https://api.telegram.org/bot${TELEGRAM_BOT_TOKEN}/sendMessage" \
+              --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" \
+              --data-urlencode "text=ARENA [3/3 Maestro] No screenshot captured for ${SOURCE_REPO}"
+          fi
